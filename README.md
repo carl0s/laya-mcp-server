@@ -87,12 +87,13 @@ claude mcp add --transport http laya http://localhost:8000/mcp \
 
 ## Authentication
 
-Pick one mode with `AUTH_MODE`.
+Choose an authentication policy with `AUTH_MODE`.
 
 | Mode | Use it for | How clients authenticate |
 |---|---|---|
-| `bearer` (default) | Claude Code, n8n, scripts, any client that can send a header | `Authorization: Bearer <token>`, tokens listed in `API_TOKENS` |
+| `bearer` (default) | Claude Code, n8n, scripts, any client that can send a header | `Authorization: Bearer ***` with tokens listed in `API_TOKENS` |
 | `github` | claude.ai custom connectors, which authenticate with OAuth | GitHub login, restricted to `ALLOWED_GITHUB_USERS` |
+| `dual` | claude.ai plus cron jobs, scripts and other token clients | GitHub OAuth or a token listed in `API_TOKENS` |
 | `none` | Local development on `127.0.0.1` only | Nothing. The server logs a warning if it listens on another address. |
 
 ### Setting up GitHub OAuth for claude.ai
@@ -100,14 +101,14 @@ Pick one mode with `AUTH_MODE`.
 1. On GitHub, go to Settings, Developer settings, **OAuth Apps** (not GitHub Apps), New OAuth App.
 2. Homepage URL: your public URL, for example `https://laya.example.com`. Authorization callback URL: the same URL followed by `/auth/callback`.
 3. Copy the client ID, generate a client secret, and put both in `.env` together with `BASE_URL`, `ALLOWED_GITHUB_USERS` (GitHub usernames, comma separated) and `APP_SECRET` (`openssl rand -hex 32`).
-4. In claude.ai, add a custom connector with the URL `https://laya.example.com/mcp`.
+4. Set `AUTH_MODE=github`, or `AUTH_MODE=dual` if bearer-token clients must keep working too.
+5. In claude.ai, add a custom connector with the URL `https://laya.example.com/mcp`.
 
 GitHub lets any account complete the login, so the allowlist is enforced on every tool call. OAuth client registrations and tokens are stored encrypted in `DATA_DIR` and survive restarts as long as the volume does. Do not change `APP_SECRET` after the first start, or every client will have to reconnect.
 
-Authentication modes are mutually exclusive. Switching an existing deployment from
-`github` to `bearer` makes token-authenticated scripts and cron jobs work immediately,
-but disables the GitHub OAuth flow used by claude.ai custom connectors until the server
-is switched back to `github`.
+Use `dual` when one deployment must serve both claude.ai and token-authenticated scripts
+or cron jobs. Static API tokens are checked locally; all other bearer tokens continue
+through the normal GitHub OAuth verifier and GitHub-user allowlist.
 
 In `github` mode the REST endpoint is disabled unless you also set `API_TOKENS`.
 
@@ -183,9 +184,9 @@ set -a; source .env; set +a
 
 | Variable | Default | Description |
 |---|---|---|
-| `AUTH_MODE` | `bearer` | `none`, `bearer` or `github` |
+| `AUTH_MODE` | `bearer` | `none`, `bearer`, `github` or `dual` |
 | `API_TOKENS` | | Comma-separated bearer tokens |
-| `BASE_URL` | | Public URL of the server, required in `github` mode |
+| `BASE_URL` | | Public URL of the server, required in `github` and `dual` modes |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | | GitHub OAuth App credentials |
 | `ALLOWED_GITHUB_USERS` | | GitHub usernames allowed to use the tools |
 | `APP_SECRET` | | Signs tokens and encrypts OAuth state. Keep it stable. |

@@ -26,7 +26,7 @@ from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("laya-mcp")
@@ -49,7 +49,7 @@ def _require(name: str) -> str:
 
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
-AUTH_MODE = os.getenv("AUTH_MODE", "bearer").strip().lower()  # none | bearer | github
+AUTH_MODE = os.getenv("AUTH_MODE", "bearer").strip().lower()  # none | bearer | github | dual
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
 CHECKPOINTS = _env_list("LAYA_CHECKPOINTS", "multilingual")
 LOW_CONFIDENCE = float(os.getenv("LOW_CONFIDENCE", "0.7"))
@@ -58,10 +58,10 @@ MAX_ITEMS = int(os.getenv("MAX_ITEMS", "50"))
 API_TOKENS = _env_list("API_TOKENS")
 CALIBRATION_PATH = os.getenv("CALIBRATION_PATH", "").strip()
 
-if AUTH_MODE not in {"none", "bearer", "github"}:
-    raise SystemExit(f"AUTH_MODE must be none, bearer or github, got '{AUTH_MODE}'")
-if AUTH_MODE == "bearer" and not API_TOKENS:
-    raise SystemExit("AUTH_MODE=bearer needs at least one token in API_TOKENS")
+if AUTH_MODE not in {"none", "bearer", "github", "dual"}:
+    raise SystemExit(f"AUTH_MODE must be none, bearer, github or dual, got '{AUTH_MODE}'")
+if AUTH_MODE in {"bearer", "dual"} and not API_TOKENS:
+    raise SystemExit(f"AUTH_MODE={AUTH_MODE} needs at least one token in API_TOKENS")
 if AUTH_MODE == "bearer" and any(os.getenv(name, "").strip() for name in ("GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET")):
     log.warning("AUTH_MODE=bearer disables GitHub OAuth and claude.ai custom connectors")
 if AUTH_MODE == "none" and HOST not in {"127.0.0.1", "localhost"}:
@@ -215,8 +215,9 @@ def classify_batch(items: list[dict], questions: dict, checkpoint: str | None = 
 # ---------------------------------------------------------------------------
 
 def _build_oauth():
-    """GitHub OAuth, needed for claude.ai custom connectors."""
+    """GitHub OAuth, optionally accepting static API tokens too."""
     from cryptography.fernet import Fernet
+    from fastmcp.server.auth.auth import AccessToken
     from fastmcp.server.auth.providers.github import GitHubProvider
     from key_value.aio.stores.disk import DiskStore
     from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
@@ -224,7 +225,19 @@ def _build_oauth():
     secret = _require("APP_SECRET")
     fernet_key = base64.urlsafe_b64encode(hashlib.sha256(("fernet:" + secret).encode()).digest())
     (DATA_DIR / "oauth").mkdir(parents=True, exist_ok=True)
-    return GitHubProvider(
+    class DualAuthGitHubProvider(GitHubProvider):
+        async def verify_token(self, token: str) -> AccessToken | None:
+            if AUTH_MODE == "dual" and any(secrets.compare_digest(token, item) for item in API_TOKENS):
+                return AccessToken(
+                    token=token,
+                    client_id="api-token",
+                    scopes=list(self.required_scopes),
+                    expires_at=None,
+                    claims={"auth_type": "api_token"},
+                )
+            return await super().verify_token(token)
+
+    return DualAuthGitHubProvider(
         client_id=_require("GITHUB_CLIENT_ID"),
         client_secret=_require("GITHUB_CLIENT_SECRET"),
         base_url=_require("BASE_URL").rstrip("/"),
@@ -235,17 +248,20 @@ def _build_oauth():
 
 
 ALLOWED_GITHUB_USERS = {u.lower() for u in _env_list("ALLOWED_GITHUB_USERS")}
-if AUTH_MODE == "github" and not ALLOWED_GITHUB_USERS:
-    raise SystemExit("AUTH_MODE=github needs ALLOWED_GITHUB_USERS: GitHub lets any account complete the login")
+if AUTH_MODE in {"github", "dual"} and not ALLOWED_GITHUB_USERS:
+    raise SystemExit(f"AUTH_MODE={AUTH_MODE} needs ALLOWED_GITHUB_USERS: GitHub lets any account complete the login")
 
 
 def _check_github_user() -> None:
-    if AUTH_MODE != "github":
+    if AUTH_MODE not in {"github", "dual"}:
         return
     from fastmcp.server.dependencies import get_access_token
 
     token = get_access_token()
-    login = str((token.claims or {}).get("login", "")).lower() if token else ""
+    claims = token.claims or {} if token else {}
+    if claims.get("auth_type") == "api_token":
+        return
+    login = str(claims.get("login", "")).lower()
     if login not in ALLOWED_GITHUB_USERS:
         raise PermissionError(f"GitHub user '{login or 'unknown'}' is not allowed on this server")
 
@@ -276,7 +292,7 @@ class BearerAuth:
 # MCP server
 # ---------------------------------------------------------------------------
 
-mcp = FastMCP("laya", auth=_build_oauth() if AUTH_MODE == "github" else None)
+mcp = FastMCP("laya", auth=_build_oauth() if AUTH_MODE in {"github", "dual"} else None)
 
 TOOL_HINTS = {"readOnlyHint": True, "idempotentHint": True}
 
