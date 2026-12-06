@@ -17,6 +17,7 @@ import os
 import secrets
 import threading
 from collections import Counter
+from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 __version__ = "0.2.0"
+LAYA_VERSION = package_version("laya")
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("laya-mcp")
@@ -164,7 +166,11 @@ def _predict(state: dict[str, Any], questions: dict[str, Any], checkpoint: str |
     with _lock:
         result = _router.predict(state, questions, model=model) if model else _router.predict(state, questions)
     answers = {q: _calibrate(questions[q]["type"], dict(a)) for q, a in result["answers"].items()}
-    return {"answers": answers, "model": (result.get("routing") or {}).get("model", model)}
+    return {
+        "answers": answers,
+        "model": (result.get("routing") or {}).get("model", model),
+        "laya_version": LAYA_VERSION,
+    }
 
 
 def classify_one(state: dict, questions: dict, checkpoint: str | None = None) -> dict:
@@ -330,6 +336,7 @@ def laya_info() -> dict:
     _check_github_user()
     return {
         "version": __version__,
+        "laya_version": LAYA_VERSION,
         "checkpoints": CHECKPOINTS,
         "ready": _router is not None,
         "max_items": MAX_ITEMS,
@@ -346,7 +353,10 @@ def laya_info() -> dict:
 @mcp.custom_route("/healthz", methods=["GET"])
 async def healthz(request: Request) -> JSONResponse:
     ready = _router is not None
-    return JSONResponse({"status": "ok" if ready else "loading", "version": __version__}, status_code=200 if ready else 503)
+    return JSONResponse(
+        {"status": "ok" if ready else "loading", "version": __version__, "laya_version": LAYA_VERSION},
+        status_code=200 if ready else 503,
+    )
 
 
 @mcp.custom_route("/v1/classify", methods=["POST"])

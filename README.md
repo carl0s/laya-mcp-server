@@ -76,7 +76,7 @@ docker compose up -d
 docker compose logs -f   # the first start downloads about 1.3 GB of weights
 ```
 
-When `curl localhost:8000/healthz` returns `{"status": "ok"}`, the server is ready. The MCP endpoint is `http://localhost:8000/mcp`.
+When `curl localhost:8000/healthz` returns `{"status": "ok"}`, the server is ready. The response also reports the installed `laya_version`. The MCP endpoint is `http://localhost:8000/mcp`.
 
 Add it to Claude Code:
 
