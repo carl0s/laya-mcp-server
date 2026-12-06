@@ -36,6 +36,19 @@ Binary questions with concrete, observable criteria work best. Questions that ne
 
 All tools are read-only and idempotent.
 
+## Segregated design-system endpoint
+
+`POST /v1/design-system/classify` never calls the general `Router`. It uses a separate
+Vega agent loaded from `DESIGN_SYSTEM_MODEL_PATH`, accepts exactly one approved design-system
+family per request, and returns `accepted: true` only for answers whose `route` is `auto`.
+Requests can contain either one `state` or an `items` array. The endpoint returns `503` while
+no reviewed policy is configured, so the general `/v1/classify` service remains unaffected.
+
+The policy may expose only these family IDs: `color`, `fontFamily`, `radius`, `letterSpacing`,
+`fontSize`, `lineHeight`, `spacing`, `borderWidth`, `shadow`, `opacity`, `duration`, `easing`,
+`zIndex`, `documentationRule`, `component`, `componentVariant`, and `defaultTheme`. A family
+must also be present in the loaded policy; merely being on this allowlist is not enough.
+
 ### Question types
 
 ```json

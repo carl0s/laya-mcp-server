@@ -59,6 +59,14 @@ LOW_CONFIDENCE_FIELD = os.getenv("LOW_CONFIDENCE_FIELD", "answer_confidence")
 MAX_ITEMS = int(os.getenv("MAX_ITEMS", "50"))
 API_TOKENS = _env_list("API_TOKENS")
 CALIBRATION_PATH = os.getenv("CALIBRATION_PATH", "").strip()
+DESIGN_SYSTEM_MODEL_PATH = os.getenv("DESIGN_SYSTEM_MODEL_PATH", "").strip()
+DESIGN_SYSTEM_MAX_ITEMS = int(os.getenv("DESIGN_SYSTEM_MAX_ITEMS", "100"))
+DESIGN_SYSTEM_FAMILIES = {
+    "color", "fontFamily", "radius", "letterSpacing",
+    "fontSize", "lineHeight", "spacing", "borderWidth", "shadow",
+    "opacity", "duration", "easing", "zIndex",
+    "documentationRule", "component", "componentVariant", "defaultTheme",
+}
 
 if AUTH_MODE not in {"none", "bearer", "github", "dual"}:
     raise SystemExit(f"AUTH_MODE must be none, bearer, github or dual, got '{AUTH_MODE}'")
@@ -132,6 +140,10 @@ def _confidence(answer: dict[str, Any]) -> float | None:
 
 _router = None
 _lock = threading.Lock()  # one forward pass at a time: safer and faster on CPU
+_design_agent = None
+_design_lock = threading.Lock()
+_design_policy: dict[str, Any] = {}
+_design_error: str | None = None
 
 
 def load_model() -> None:
@@ -142,6 +154,40 @@ def load_model() -> None:
     _router = Router(max_loaded=len(CHECKPOINTS))
     _router.preload(CHECKPOINTS)
     log.info("Model ready")
+
+
+def load_design_model() -> None:
+    """Load the optional vertical policy without changing the general router."""
+    global _design_agent, _design_policy, _design_error
+    if not DESIGN_SYSTEM_MODEL_PATH:
+        log.info("Design-system policy not configured; vertical endpoint stays unavailable")
+        return
+    try:
+        from laya import Agent
+
+        log.info("Loading segregated design-system policy")
+        agent = Agent()
+        report = agent.load_calibration(DESIGN_SYSTEM_MODEL_PATH)
+        heads = set(report.get("heads") or [])
+        unexpected = heads - DESIGN_SYSTEM_FAMILIES
+        if unexpected:
+            raise ValueError(f"policy contains unsupported heads: {', '.join(sorted(unexpected))}")
+        if not heads:
+            raise ValueError("policy contains no design-system heads")
+        _design_agent = agent
+        _design_policy = {
+            "name": Path(DESIGN_SYSTEM_MODEL_PATH).name,
+            "families": sorted(heads),
+            "calibrated": bool(report.get("calibrated")),
+            "verified": (report.get("verified") or {}).get("status"),
+        }
+        _design_error = None
+        log.info("Design-system policy ready: %s", ", ".join(sorted(heads)))
+    except Exception as exc:
+        _design_agent = None
+        _design_policy = {}
+        _design_error = type(exc).__name__
+        log.exception("Design-system policy failed to load; general model remains available")
 
 
 def _validate(questions: dict[str, Any]) -> None:
@@ -214,6 +260,53 @@ def classify_batch(items: list[dict], questions: dict, checkpoint: str | None = 
     if include_all:
         out["items"] = rows
     return out
+
+
+def _validate_design_questions(questions: dict[str, Any]) -> str:
+    _validate(questions)
+    if len(questions) != 1:
+        raise ValueError("design-system requests need exactly one question: the element's family")
+    family = next(iter(questions))
+    if family not in DESIGN_SYSTEM_FAMILIES:
+        raise ValueError(f"unsupported design-system family '{family}'")
+    loaded = set(_design_policy.get("families") or [])
+    if family not in loaded:
+        raise ValueError(f"design-system family '{family}' is not in the adopted policy")
+    return family
+
+
+def classify_design_system(items: list[dict], questions: dict[str, Any]) -> dict[str, Any]:
+    if _design_agent is None:
+        raise RuntimeError("Design-system model is not available")
+    family = _validate_design_questions(questions)
+    if not isinstance(items, list):
+        raise ValueError("items must be an array of state objects")
+    if not items:
+        raise ValueError("items is empty")
+    if any(not isinstance(item, dict) for item in items):
+        raise ValueError("every design-system item must be a state object")
+    if len(items) > DESIGN_SYSTEM_MAX_ITEMS:
+        raise ValueError(f"At most {DESIGN_SYSTEM_MAX_ITEMS} design-system items per call, got {len(items)}")
+    rows = []
+    with _design_lock:
+        for index, state in enumerate(items):
+            result = _design_agent.predict(state, questions, mode="auto")
+            answer = result["answers"][family]
+            rows.append({
+                "index": index,
+                "id": state.get("id") if isinstance(state, dict) else None,
+                "accepted": answer.get("route") == "auto",
+                "answer": answer,
+            })
+    return {
+        "scope": "design-system",
+        "laya_version": LAYA_VERSION,
+        "policy": _design_policy,
+        "family": family,
+        "n": len(rows),
+        "accepted": sum(bool(row["accepted"]) for row in rows),
+        "items": rows,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +436,13 @@ def laya_info() -> dict:
         "low_confidence_threshold": LOW_CONFIDENCE,
         "low_confidence_field": "calibrated.answer_confidence" if CALIBRATION else LOW_CONFIDENCE_FIELD,
         "calibration": CALIBRATION,
+        "design_system": {
+            "configured": bool(DESIGN_SYSTEM_MODEL_PATH),
+            "ready": _design_agent is not None,
+            "policy": _design_policy or None,
+            "error": _design_error,
+            "max_items": DESIGN_SYSTEM_MAX_ITEMS,
+        },
     }
 
 
@@ -379,6 +479,24 @@ async def rest_classify(request: Request) -> JSONResponse:
         return JSONResponse({"error": str(exc)}, status_code=503)
 
 
+@mcp.custom_route("/v1/design-system/classify", methods=["POST"])
+async def rest_design_system_classify(request: Request) -> JSONResponse:
+    """Use only the segregated, adopted design-system policy; never the general router."""
+    if AUTH_MODE != "none" and not _token_ok(request.headers.get("authorization", "")):
+        return JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+    try:
+        body = await request.json()
+        items = body.get("items")
+        if items is None:
+            items = [body.get("state") or {}]
+        result = classify_design_system(items, body.get("questions"))
+        return JSONResponse(result)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except RuntimeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+
+
 def create_app():
     middleware = [Middleware(BearerAuth, open_paths={"/healthz"})] if AUTH_MODE == "bearer" else []
     # Stateless JSON responses work behind any reverse proxy, including ones that speak HTTP/1.0
@@ -388,6 +506,7 @@ def create_app():
 def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     load_model()
+    load_design_model()
     log.info("Laya MCP %s on http://%s:%d/mcp (auth: %s)", __version__, HOST, PORT, AUTH_MODE)
     uvicorn.run(create_app(), host=HOST, port=PORT, proxy_headers=True, forwarded_allow_ips="*")
 
