@@ -49,6 +49,51 @@ The policy may expose only these family IDs: `color`, `fontFamily`, `radius`, `l
 `zIndex`, `documentationRule`, `component`, `componentVariant`, and `defaultTheme`. A family
 must also be present in the loaded policy; merely being on this allowlist is not enough.
 
+## Isolated design-system training API
+
+`POST /v1/design-system/train` starts an authenticated background job that fits and calibrates
+one design-system family. It never mutates the general Router and never activates the resulting
+policy. Only one job runs at a time; the result remains `manual-review-required` until a human
+reviews the report and deliberately configures `DESIGN_SYSTEM_MODEL_PATH`.
+
+The JSON body contains:
+
+```json
+{
+  "dataset": {"name": "public-design-systems-phase-1"},
+  "questions": {
+    "color": {
+      "type": "choice",
+      "instructions": "Which semantic role does this color represent?",
+      "criteria": {
+        "background": "Page background",
+        "text": "Main text"
+      }
+    }
+  },
+  "rows": [
+    {
+      "state": {"id": "token-1", "name": "--surface", "value": "#ffffff"},
+      "gold": {"color": "background"}
+    }
+  ],
+  "folds": 5,
+  "target_precision": 0.95
+}
+```
+
+The endpoint accepts exactly one allowlisted family per job, `choice` questions only, at least
+`folds` examples for every label, and enough rows for Laya's separate fit/calibration split.
+It returns `202 Accepted` and a job ID. Poll `GET /v1/design-system/train/{job_id}`. When the
+job is complete, download the immutable policy zip from
+`GET /v1/design-system/train/{job_id}/artifact`; its SHA-256 is included in the status response.
+Submitted rows are kept only in memory while training and are not written to the job metadata.
+A server restart marks an in-flight job as failed instead of leaving it permanently `running`.
+
+The bearer token is required for start, status and artifact download. `409` means another job is
+already active or the requested artifact is not ready. Training errors are recorded in the job
+status without affecting `/v1/classify` or the currently loaded design-system policy.
+
 ### Question types
 
 ```json
@@ -208,7 +253,9 @@ set -a; source .env; set +a
 | `LOW_CONFIDENCE` | `0.7` | Answers below this are reported in `low_confidence` |
 | `LOW_CONFIDENCE_FIELD` | `answer_confidence` | Field used when no calibration is loaded: `answer_confidence` or the stricter `confidence` |
 | `CALIBRATION_PATH` | | JSON file with temperatures |
-| `OMP_NUM_THREADS` | | CPU threads for inference |
+| `DESIGN_SYSTEM_TRAINING_MAX_ROWS` | `5000` | Maximum labelled rows accepted by one isolated design-system training job |
+| `DESIGN_SYSTEM_TRAINING_MAX_BYTES` | `26214400` | Maximum JSON request size for one training job (25 MiB) |
+| `OMP_NUM_THREADS` | | CPU threads for inference and training |
 | `HOST`, `PORT` | `0.0.0.0`, `8000` | Listen address |
 | `DATA_DIR` | `./data` (`/data` in Docker) | OAuth state and anything else the server persists |
 | `HF_HOME` | | Where the model weights are cached |

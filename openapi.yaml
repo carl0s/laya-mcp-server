@@ -1,0 +1,613 @@
+openapi: 3.1.0
+info:
+  title: Laya API
+  version: 0.3.0
+  description: >-
+    REST API for Laya typed-decision models. The same service also exposes an
+    MCP Streamable HTTP endpoint at /mcp.
+servers:
+  - url: https://laya.cfp.me
+paths:
+  /healthz:
+    get:
+      summary: Check model readiness
+      security: []
+      responses:
+        '200':
+          description: General model is ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '503':
+          description: General model is loading
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /v1/classify:
+    post:
+      summary: Classify one state or a batch of states
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/SingleClassificationRequest'
+                - $ref: '#/components/schemas/BatchClassificationRequest'
+            examples:
+              single:
+                value:
+                  state:
+                    id: ticket-123
+                    text: Il servizio e fermo per tutti gli utenti
+                  questions:
+                    urgency:
+                      type: choice
+                      instructions: Classifica l'urgenza del ticket
+                      criteria:
+                        high: Richiede intervento immediato
+                        low: Puo aspettare
+              batch:
+                value:
+                  items:
+                    - id: ticket-1
+                      text: Sistema completamente offline
+                    - id: ticket-2
+                      text: Modifica richiesta per il mese prossimo
+                  questions:
+                    urgency:
+                      type: choice
+                      instructions: Classifica l'urgenza
+                      criteria:
+                        high: Intervento immediato
+                        low: Puo aspettare
+                  include_all: true
+      responses:
+        '200':
+          description: Classification result
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/SingleClassificationResponse'
+                  - $ref: '#/components/schemas/BatchClassificationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/design-system/classify:
+    post:
+      summary: Classify design-system elements with the segregated adopted policy
+      description: >-
+        Requires exactly one question. The question name is the element family
+        and must be present in the loaded design-system policy. A row is accepted
+        only when its answer route is auto.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/DesignSingleRequest'
+                - $ref: '#/components/schemas/DesignBatchRequest'
+            example:
+              state:
+                id: token-color-primary
+                name: --color-primary
+                value: '#0057ff'
+                computed:
+                  luminance: 0.18
+                  contrastOnWhite: 5.2
+              questions:
+                color:
+                  type: choice
+                  instructions: Quale ruolo semantico rappresenta questo colore?
+                  criteria:
+                    background: Sfondo generale
+                    text: Testo principale
+                    primary: Azione o accento principale
+                    other: Nessun ruolo supportato
+      responses:
+        '200':
+          description: Design-system classification result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DesignResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/design-system/train:
+    post:
+      summary: Start an isolated design-system training job
+      description: >-
+        Fits and calibrates exactly one allowlisted choice family in a background
+        job. The resulting policy is never activated automatically.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrainingRequest'
+      responses:
+        '202':
+          description: Training job accepted
+          headers:
+            Location:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrainingJob'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Another training job is active
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Training request exceeds the configured byte limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/design-system/train/{job_id}:
+    get:
+      summary: Read training job status and report
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TrainingJobId'
+      responses:
+        '200':
+          description: Training job status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrainingJob'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Training job not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/design-system/train/{job_id}/artifact:
+    get:
+      summary: Download a completed training policy
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TrainingJobId'
+      responses:
+        '200':
+          description: Immutable Laya policy archive
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Training job not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Training job is not complete
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque API token
+  parameters:
+    TrainingJobId:
+      name: job_id
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{32}$'
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Missing or invalid bearer token
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            const: Bearer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: unauthorized
+    Unavailable:
+      description: Required model is not ready or not configured
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Health:
+      type: object
+      required: [status, version, laya_version]
+      properties:
+        status:
+          type: string
+          enum: [ok, loading]
+        version:
+          type: string
+        laya_version:
+          type: string
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+    State:
+      type: object
+      additionalProperties: true
+    ChoiceQuestion:
+      type: object
+      required: [type, criteria]
+      properties:
+        type:
+          const: choice
+        instructions:
+          type: string
+        criteria:
+          type: object
+          minProperties: 1
+          additionalProperties:
+            type: string
+    ScoreQuestion:
+      type: object
+      required: [type, criteria]
+      properties:
+        type:
+          const: score
+        instructions:
+          type: string
+        criteria:
+          type: array
+          minItems: 1
+          items:
+            type: string
+    NoulQuestion:
+      type: object
+      required: [type]
+      properties:
+        type:
+          const: noul
+        instructions:
+          type: string
+        criteria: {}
+    Question:
+      oneOf:
+        - $ref: '#/components/schemas/ChoiceQuestion'
+        - $ref: '#/components/schemas/ScoreQuestion'
+        - $ref: '#/components/schemas/NoulQuestion'
+    Questions:
+      type: object
+      minProperties: 1
+      additionalProperties:
+        $ref: '#/components/schemas/Question'
+    SingleClassificationRequest:
+      type: object
+      required: [state, questions]
+      properties:
+        state:
+          $ref: '#/components/schemas/State'
+        questions:
+          $ref: '#/components/schemas/Questions'
+        checkpoint:
+          type: string
+    BatchClassificationRequest:
+      type: object
+      required: [items, questions]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/State'
+        questions:
+          $ref: '#/components/schemas/Questions'
+        checkpoint:
+          type: string
+        include_all:
+          type: boolean
+          default: false
+    Answer:
+      type: object
+      additionalProperties: true
+      properties:
+        type:
+          type: string
+          enum: [choice, score, noul]
+        choice:
+          type: string
+        probabilities:
+          type: object
+          additionalProperties:
+            type: number
+        score:
+          type: number
+        noul:
+          type: number
+          minimum: 0
+          maximum: 1
+        confidence:
+          type: number
+        answer_confidence:
+          type: number
+        route:
+          type: string
+        calibrated:
+          type: object
+          additionalProperties: true
+    SingleClassificationResponse:
+      type: object
+      required: [answers, model, laya_version]
+      properties:
+        answers:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/Answer'
+        model:
+          type: [string, 'null']
+        laya_version:
+          type: string
+    LowConfidenceRow:
+      type: object
+      required: [index, question, answer]
+      properties:
+        index:
+          type: integer
+        id: {}
+        question:
+          type: string
+        answer:
+          $ref: '#/components/schemas/Answer'
+    BatchItem:
+      type: object
+      required: [index, answers]
+      properties:
+        index:
+          type: integer
+        id: {}
+        answers:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/Answer'
+    BatchClassificationResponse:
+      type: object
+      required: [n, summary, low_confidence_threshold, low_confidence]
+      properties:
+        n:
+          type: integer
+        summary:
+          type: object
+          additionalProperties: true
+        low_confidence_threshold:
+          type: number
+        low_confidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/LowConfidenceRow'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BatchItem'
+    DesignFamily:
+      type: string
+      enum:
+        - color
+        - fontFamily
+        - radius
+        - letterSpacing
+        - fontSize
+        - lineHeight
+        - spacing
+        - borderWidth
+        - shadow
+        - opacity
+        - duration
+        - easing
+        - zIndex
+        - documentationRule
+        - component
+        - componentVariant
+        - defaultTheme
+    DesignSingleRequest:
+      type: object
+      required: [state, questions]
+      properties:
+        state:
+          $ref: '#/components/schemas/State'
+        questions:
+          $ref: '#/components/schemas/Questions'
+    DesignBatchRequest:
+      type: object
+      required: [items, questions]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/State'
+        questions:
+          $ref: '#/components/schemas/Questions'
+    DesignPolicy:
+      type: object
+      required: [name, families, calibrated]
+      properties:
+        name:
+          type: string
+        families:
+          type: array
+          items:
+            $ref: '#/components/schemas/DesignFamily'
+        calibrated:
+          type: boolean
+        verified:
+          type: [string, 'null']
+    DesignItem:
+      type: object
+      required: [index, accepted, answer]
+      properties:
+        index:
+          type: integer
+        id: {}
+        accepted:
+          type: boolean
+        answer:
+          $ref: '#/components/schemas/Answer'
+    DesignResponse:
+      type: object
+      required: [scope, laya_version, policy, family, n, accepted, items]
+      properties:
+        scope:
+          const: design-system
+        laya_version:
+          type: string
+        policy:
+          $ref: '#/components/schemas/DesignPolicy'
+        family:
+          $ref: '#/components/schemas/DesignFamily'
+        n:
+          type: integer
+        accepted:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DesignItem'
+    TrainingRow:
+      type: object
+      required: [state, gold]
+      properties:
+        state:
+          $ref: '#/components/schemas/State'
+        gold:
+          type: object
+          minProperties: 1
+          maxProperties: 1
+          additionalProperties:
+            type: string
+    TrainingRequest:
+      type: object
+      required: [questions, rows]
+      properties:
+        dataset:
+          type: object
+          additionalProperties: true
+        questions:
+          description: Exactly one allowlisted choice family
+          allOf:
+            - $ref: '#/components/schemas/Questions'
+        rows:
+          type: array
+          minItems: 1
+          maxItems: 5000
+          items:
+            $ref: '#/components/schemas/TrainingRow'
+        folds:
+          type: integer
+          minimum: 2
+          maximum: 10
+          default: 5
+        target_precision:
+          type: number
+          minimum: 0.5
+          maximum: 1
+          default: 0.95
+    TrainingJob:
+      type: object
+      required: [id, status, scope, family, n_rows, label_counts, folds, target_precision, activation]
+      properties:
+        id:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+        status:
+          type: string
+          enum: [queued, running, completed, failed]
+        scope:
+          const: design-system
+        family:
+          $ref: '#/components/schemas/DesignFamily'
+        n_rows:
+          type: integer
+        label_counts:
+          type: object
+          additionalProperties:
+            type: integer
+        folds:
+          type: integer
+        target_precision:
+          type: number
+        dataset:
+          type: object
+          additionalProperties: true
+        activation:
+          const: manual-review-required
+        report:
+          type: object
+          additionalProperties: true
+        saved:
+          type: object
+          additionalProperties: true
+        artifact_url:
+          type: string
+        artifact_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        error:
+          oneOf:
+            - type: 'null'
+            - type: object
+              properties:
+                type:
+                  type: string
+                message:
+                  type: string

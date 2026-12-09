@@ -15,7 +15,9 @@ import logging
 import math
 import os
 import secrets
+import shutil
 import threading
+import uuid
 from collections import Counter
 from importlib.metadata import version as package_version
 from pathlib import Path
@@ -25,9 +27,9 @@ import uvicorn
 from fastmcp import FastMCP
 from starlette.middleware import Middleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import FileResponse, JSONResponse
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 LAYA_VERSION = package_version("laya")
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -61,6 +63,9 @@ API_TOKENS = _env_list("API_TOKENS")
 CALIBRATION_PATH = os.getenv("CALIBRATION_PATH", "").strip()
 DESIGN_SYSTEM_MODEL_PATH = os.getenv("DESIGN_SYSTEM_MODEL_PATH", "").strip()
 DESIGN_SYSTEM_MAX_ITEMS = int(os.getenv("DESIGN_SYSTEM_MAX_ITEMS", "100"))
+DESIGN_SYSTEM_TRAINING_MAX_ROWS = int(os.getenv("DESIGN_SYSTEM_TRAINING_MAX_ROWS", "5000"))
+DESIGN_SYSTEM_TRAINING_MAX_BYTES = int(os.getenv("DESIGN_SYSTEM_TRAINING_MAX_BYTES", str(25 * 1024 * 1024)))
+DESIGN_SYSTEM_TRAINING_DIR = DATA_DIR / "design-system-training"
 DESIGN_SYSTEM_FAMILIES = {
     "color", "fontFamily", "radius", "letterSpacing",
     "fontSize", "lineHeight", "spacing", "borderWidth", "shadow",
@@ -144,6 +149,8 @@ _design_agent = None
 _design_lock = threading.Lock()
 _design_policy: dict[str, Any] = {}
 _design_error: str | None = None
+_training_guard = threading.Lock()
+_training_active_job: str | None = None
 
 
 def load_model() -> None:
@@ -309,6 +316,210 @@ def classify_design_system(items: list[dict], questions: dict[str, Any]) -> dict
     }
 
 
+class TrainingBusyError(RuntimeError):
+    pass
+
+
+def _job_dir(job_id: str) -> Path:
+    return DESIGN_SYSTEM_TRAINING_DIR / job_id
+
+
+def _job_path(job_id: str) -> Path:
+    return _job_dir(job_id) / "job.json"
+
+
+def _write_job(job: dict[str, Any]) -> None:
+    directory = _job_dir(job["id"])
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = _job_path(job["id"])
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(job, ensure_ascii=False, indent=2, default=str) + "\n")
+    os.chmod(temporary, 0o600)
+    temporary.replace(path)
+
+
+def _read_job(job_id: str) -> dict[str, Any] | None:
+    if len(job_id) != 32 or any(ch not in "0123456789abcdef" for ch in job_id):
+        return None
+    path = _job_path(job_id)
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text())
+
+
+def _validate_training_request(body: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        raise ValueError("request body must be an object")
+    questions = body.get("questions")
+    if not isinstance(questions, dict):
+        raise ValueError("questions must be a non-empty object: {name: {type, instructions, criteria}}")
+    _validate(questions)
+    if len(questions) != 1:
+        raise ValueError("design-system training needs exactly one question/family per job")
+    family = next(iter(questions))
+    if family not in DESIGN_SYSTEM_FAMILIES:
+        raise ValueError(f"unsupported design-system family '{family}'")
+    if questions[family]["type"] != "choice":
+        raise ValueError("design-system training currently supports choice questions only")
+
+    rows = body.get("rows")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("rows must be a non-empty array")
+    if len(rows) > DESIGN_SYSTEM_TRAINING_MAX_ROWS:
+        raise ValueError(
+            f"At most {DESIGN_SYSTEM_TRAINING_MAX_ROWS} training rows per job, got {len(rows)}"
+        )
+
+    labels = set(questions[family]["criteria"])
+    if not labels or any(not isinstance(label, str) or not label for label in labels):
+        raise ValueError("design-system labels must be non-empty strings")
+    counts = Counter()
+    clean_rows = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or not isinstance(row.get("state"), dict):
+            raise ValueError(f"row {index} needs a state object")
+        gold = row.get("gold") if row.get("gold") is not None else row.get("expected")
+        if not isinstance(gold, dict) or set(gold) != {family}:
+            raise ValueError(f"row {index} needs gold exactly as {{{family!r}: <label>}}")
+        label = gold[family]
+        if label not in labels:
+            raise ValueError(f"row {index}: unknown label {label!r} for family {family!r}")
+        counts[str(label)] += 1
+        clean_rows.append({"state": row["state"], "gold": {family: label}})
+
+    folds = body.get("folds", 5)
+    if isinstance(folds, bool) or not isinstance(folds, int) or not 2 <= folds <= 10:
+        raise ValueError("folds must be an integer between 2 and 10")
+    missing = {label: folds - counts[label] for label in labels if counts[label] < folds}
+    if missing:
+        detail = ", ".join(f"{label}: need {need} more" for label, need in sorted(missing.items()))
+        raise ValueError(f"every label needs at least folds={folds} rows ({detail})")
+
+    from laya import VegaAgent
+
+    minimum = VegaAgent.min_rows(questions, folds=folds, calibrate=True)
+    if len(clean_rows) < minimum:
+        raise ValueError(f"training needs at least {minimum} labelled rows; got {len(clean_rows)}")
+
+    target_precision = body.get("target_precision", 0.95)
+    if isinstance(target_precision, bool) or not isinstance(target_precision, (int, float)):
+        raise ValueError("target_precision must be a number")
+    target_precision = float(target_precision)
+    if not 0.5 <= target_precision <= 1.0:
+        raise ValueError("target_precision must be between 0.5 and 1.0")
+
+    dataset = body.get("dataset") or {}
+    if not isinstance(dataset, dict):
+        raise ValueError("dataset must be an object when provided")
+    return {
+        "family": family,
+        "questions": questions,
+        "rows": clean_rows,
+        "folds": folds,
+        "target_precision": target_precision,
+        "dataset": dataset,
+        "label_counts": dict(sorted(counts.items())),
+    }
+
+
+def _run_training_job(job_id: str, spec: dict[str, Any]) -> None:
+    global _training_active_job
+    job = _read_job(job_id) or {"id": job_id}
+    try:
+        from laya import Agent
+
+        job.update({"status": "running", "error": None})
+        _write_job(job)
+        agent = Agent()
+        report = agent.fit(
+            spec["rows"],
+            questions=spec["questions"],
+            folds=spec["folds"],
+            calibrate=True,
+            target_precision=spec["target_precision"],
+        )
+        policy_dir = _job_dir(job_id) / "policy"
+        policy_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        (policy_dir / "questions.json").write_text(
+            json.dumps(spec["questions"], ensure_ascii=False, indent=2) + "\n"
+        )
+        saved = agent.save_calibration(str(policy_dir))
+        archive_base = str(_job_dir(job_id) / "policy")
+        archive = Path(shutil.make_archive(archive_base, "zip", root_dir=policy_dir))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        job.update({
+            "status": "completed",
+            "report": report,
+            "saved": {k: v for k, v in saved.items() if k != "path"},
+            "artifact_url": f"/v1/design-system/train/{job_id}/artifact",
+            "artifact_sha256": digest,
+            "activation": "manual-review-required",
+        })
+        _write_job(job)
+    except Exception as exc:
+        log.exception("Design-system training job %s failed", job_id)
+        job.update({
+            "status": "failed",
+            "error": {"type": type(exc).__name__, "message": str(exc)},
+        })
+        _write_job(job)
+    finally:
+        with _training_guard:
+            if _training_active_job == job_id:
+                _training_active_job = None
+
+
+def start_training_job(body: dict[str, Any]) -> dict[str, Any]:
+    global _training_active_job
+    spec = _validate_training_request(body)
+    with _training_guard:
+        if _training_active_job:
+            active = _read_job(_training_active_job)
+            if active and active.get("status") in {"queued", "running"}:
+                raise TrainingBusyError(f"training job {_training_active_job} is already running")
+            _training_active_job = None
+        job_id = uuid.uuid4().hex
+        job = {
+            "id": job_id,
+            "status": "queued",
+            "scope": "design-system",
+            "family": spec["family"],
+            "n_rows": len(spec["rows"]),
+            "label_counts": spec["label_counts"],
+            "folds": spec["folds"],
+            "target_precision": spec["target_precision"],
+            "dataset": spec["dataset"],
+            "activation": "manual-review-required",
+        }
+        _write_job(job)
+        _training_active_job = job_id
+        thread = threading.Thread(
+            target=_run_training_job,
+            args=(job_id, spec),
+            name=f"laya-training-{job_id[:8]}",
+            daemon=True,
+        )
+        thread.start()
+        return job
+
+
+def recover_interrupted_training_jobs() -> None:
+    """A daemon thread cannot survive a restart; make that state explicit."""
+    if not DESIGN_SYSTEM_TRAINING_DIR.is_dir():
+        return
+    for path in DESIGN_SYSTEM_TRAINING_DIR.glob("*/job.json"):
+        try:
+            job = json.loads(path.read_text())
+            if job.get("status") in {"queued", "running"}:
+                job.update({
+                    "status": "failed",
+                    "error": {"type": "Interrupted", "message": "server restarted during training"},
+                })
+                _write_job(job)
+        except Exception:
+            log.exception("Could not recover training job metadata at %s", path)
+
+
 # ---------------------------------------------------------------------------
 # Auth
 # ---------------------------------------------------------------------------
@@ -442,6 +653,13 @@ def laya_info() -> dict:
             "policy": _design_policy or None,
             "error": _design_error,
             "max_items": DESIGN_SYSTEM_MAX_ITEMS,
+            "training": {
+                "endpoint": "/v1/design-system/train",
+                "max_rows": DESIGN_SYSTEM_TRAINING_MAX_ROWS,
+                "max_bytes": DESIGN_SYSTEM_TRAINING_MAX_BYTES,
+                "active_job": _training_active_job,
+                "activation": "manual-review-required",
+            },
         },
     }
 
@@ -497,6 +715,64 @@ async def rest_design_system_classify(request: Request) -> JSONResponse:
         return JSONResponse({"error": str(exc)}, status_code=503)
 
 
+@mcp.custom_route("/v1/design-system/train", methods=["POST"])
+async def rest_design_system_train(request: Request) -> JSONResponse:
+    """Start one isolated design-system training job; never activates its policy."""
+    if AUTH_MODE != "none" and not _token_ok(request.headers.get("authorization", "")):
+        return JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+    try:
+        chunks = []
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > DESIGN_SYSTEM_TRAINING_MAX_BYTES:
+                return JSONResponse(
+                    {"error": f"training request exceeds {DESIGN_SYSTEM_TRAINING_MAX_BYTES} bytes"},
+                    status_code=413,
+                )
+            chunks.append(chunk)
+        body = json.loads(b"".join(chunks))
+        job = start_training_job(body)
+        return JSONResponse(job, status_code=202, headers={"Location": f"/v1/design-system/train/{job['id']}"})
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except TrainingBusyError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+
+
+@mcp.custom_route("/v1/design-system/train/{job_id}", methods=["GET"])
+async def rest_design_system_training_status(request: Request) -> JSONResponse:
+    """Return metadata and report for a training job, never the submitted rows."""
+    if AUTH_MODE != "none" and not _token_ok(request.headers.get("authorization", "")):
+        return JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+    job = _read_job(request.path_params.get("job_id", ""))
+    if job is None:
+        return JSONResponse({"error": "training job not found"}, status_code=404)
+    return JSONResponse(job)
+
+
+@mcp.custom_route("/v1/design-system/train/{job_id}/artifact", methods=["GET"])
+async def rest_design_system_training_artifact(request: Request):
+    """Download the immutable policy zip produced by a completed job."""
+    if AUTH_MODE != "none" and not _token_ok(request.headers.get("authorization", "")):
+        return JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+    job_id = request.path_params.get("job_id", "")
+    job = _read_job(job_id)
+    if job is None:
+        return JSONResponse({"error": "training job not found"}, status_code=404)
+    if job.get("status") != "completed":
+        return JSONResponse({"error": f"training job is {job.get('status', 'not ready')}"}, status_code=409)
+    archive = _job_dir(job_id) / "policy.zip"
+    if not archive.is_file():
+        return JSONResponse({"error": "training artifact is missing"}, status_code=500)
+    return FileResponse(
+        archive,
+        media_type="application/zip",
+        filename=f"laya-design-system-{job_id}.zip",
+        headers={"ETag": job.get("artifact_sha256", "")},
+    )
+
+
 def create_app():
     middleware = [Middleware(BearerAuth, open_paths={"/healthz"})] if AUTH_MODE == "bearer" else []
     # Stateless JSON responses work behind any reverse proxy, including ones that speak HTTP/1.0
@@ -505,6 +781,7 @@ def create_app():
 
 def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    recover_interrupted_training_jobs()
     load_model()
     load_design_model()
     log.info("Laya MCP %s on http://%s:%d/mcp (auth: %s)", __version__, HOST, PORT, AUTH_MODE)
