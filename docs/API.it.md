@@ -2,7 +2,7 @@
 
 Documentazione della API pubblicata su `https://laya.cfp.me`.
 
-**Versione server verificata:** `0.2.0`  
+**Versione server verificata:** `0.3.0`  
 **Versione Laya verificata:** `0.5.12`  
 **Checkpoint generale:** `multilingual`
 
@@ -45,7 +45,7 @@ Risposta `200`:
 ```json
 {
   "status": "ok",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "laya_version": "0.5.12"
 }
 ```
@@ -566,9 +566,13 @@ La specifica machine-readable è in [`openapi.yaml`](./openapi.yaml).
 
 ## Verifica effettuata
 
-L'8 dicembre 2026 sono stati verificati sul deployment pubblico:
+Il 9 dicembre 2026 sono stati verificati sul deployment pubblico:
 
-- `GET /healthz` → `200`
+- `GET /healthz` → `200`, server `0.3.0`, Laya `0.5.12`
 - `POST /v1/classify` senza token → `401`
-- `POST /v1/classify` con token e inferenza reale → `200`
+- `POST /v1/classify` con token e inferenza reale → `200`, prima e dopo l'addestramento
+- `POST /v1/design-system/train` → `202`; job reale completato su 20 righe
+- `GET /v1/design-system/train/{job_id}` → `200`, report e SHA-256 presenti
+- download artefatto → `200`, SHA-256 verificato
 - `POST /v1/design-system/classify` → `503`, coerente con policy verticale non ancora configurata
+- MCP `initialize`, `tools/list` e `laya_info` → `200`
